@@ -1,10 +1,11 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
+from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity, get_jwt
 from flask_bcrypt import Bcrypt
 from config import Config
 from models import db, User, Complaint, ComplaintLog
 from datetime import datetime
+from sqlalchemy import inspect as sa_inspect, text as sa_text
 import re
 import os
 from dotenv import load_dotenv
@@ -12,7 +13,17 @@ from dotenv import load_dotenv
 load_dotenv()  # Load variables from .env
 
 app = Flask(__name__)
-CORS(app)
+
+# ── Restrictive CORS policy (no wildcard) ──────────────────
+# CORS(app) previously reflected ANY origin (Access-Control-Allow-Origin: *),
+# letting arbitrary websites call this API and read the responses (CWE-942).
+# Only origins listed in CORS_ORIGINS (comma-separated) are allowed now.
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+    if origin.strip()
+]
+CORS(app, origins=ALLOWED_ORIGINS)
 
 # --- SECURITY CONFIGURATION ---
 # JWT secret key loaded from environment — never hard-coded
@@ -22,10 +33,88 @@ if not app.config["JWT_SECRET_KEY"]:
 
 app.config['JWT_VERIFY_SUB'] = False
 jwt = JWTManager(app)
+
+# ── JWT revocation (logout) ─────────────────────────────────
+# Tokens issued at login carry a unique "jti" claim. Once a user logs out,
+# that jti is added to BLOCKLIST and every subsequent request carrying it
+# is rejected with 401 Unauthorized.
+BLOCKLIST = set()
+
+
+@jwt.token_in_blocklist_loader
+def check_if_token_revoked(jwt_header, jwt_payload):
+    return jwt_payload.get("jti") in BLOCKLIST
+
+
+# ── M2-F07: JWT failures return generic JSON ───────────────
+# flask-jwt-extended's default loaders echo internal details such as
+# "Signature verification failed" or "Token has been revoked". Every JWT
+# rejection (missing/invalid/expired/revoked) now returns one clean 401.
+def _jwt_unauthorized_response(*_args, **_kwargs):
+    return jsonify({"message": "Unauthorized"}), 401
+
+
+jwt.unauthorized_loader(_jwt_unauthorized_response)
+jwt.invalid_token_loader(_jwt_unauthorized_response)
+jwt.expired_token_loader(_jwt_unauthorized_response)
+jwt.revoked_token_loader(_jwt_unauthorized_response)
+
+
 app.config.from_object(Config)
 
 db.init_app(app)
 bcrypt = Bcrypt(app)
+
+
+# ── Header hardening ───────────────────────────────────────
+# Applied to EVERY response (including errors):
+#   * Server                    -> removed, no stack/version disclosure (M1-06c)
+#   * X-Frame-Options           -> DENY, blocks framing/clickjacking (M2-F02)
+#   * Content-Security-Policy   -> no external sources + frame-ancestors 'none'
+#                                  (M2-F02 framing, M2-F05 restrictive CSP)
+#   * X-Content-Type-Options    -> nosniff, no MIME sniffing (M2-F06)
+CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; "
+    "script-src 'none'; "
+    "style-src 'none'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+@app.after_request
+def apply_security_headers(response):
+    response.headers.pop("Server", None)
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+# ── Clean JSON error responses (M2-F07) ────────────────────
+# Flask/JWT defaults leak framework, JWT and (when debug is on) stack-trace
+# details as HTML. Every error now returns one non-technical JSON message.
+
+@app.errorhandler(400)
+def handle_bad_request(error):
+    return jsonify({"message": "Bad request"}), 400
+
+
+@app.errorhandler(401)
+def handle_unauthorized(error):
+    return jsonify({"message": "Unauthorized"}), 401
+
+
+@app.errorhandler(404)
+def handle_not_found(error):
+    return jsonify({"message": "Resource not found"}), 404
+
+
+@app.errorhandler(500)
+def handle_internal_error(error):
+    return jsonify({"message": "Internal server error"}), 500
 
 
 # ── Helpers ─────────────────────────────────────────────────
@@ -34,6 +123,18 @@ def sanitize_text(value: str) -> str:
     """Strip leading/trailing whitespace and collapse internal runs of
     whitespace to a single space. Returns a clean string."""
     return re.sub(r'\s+', ' ', value.strip())
+
+
+# ── Complaint status rules (M2-F03) ────────────────────────
+# Only these status values may ever be stored...
+ALLOWED_STATUSES = ("Pending", "In Progress", "Resolved")
+
+# ...and only these transitions are permitted between them.
+ALLOWED_STATUS_TRANSITIONS = {
+    "Pending": {"In Progress", "Resolved"},
+    "In Progress": {"Pending", "Resolved"},
+    "Resolved": {"Pending"},  # reopen only; rework starts from Pending
+}
 
 
 # ============================================================
@@ -112,15 +213,58 @@ def register_admin():
     return jsonify({"message": "Admin registered successfully"})
 
 
+# ── Brute-force protection for /login ───────────────────────
+# A maximum of 3 failed attempts is allowed per IP and per email.
+# The 4th attempt is rejected with HTTP 429 before credentials are checked.
+LOGIN_MAX_FAILED_ATTEMPTS = 3
+_login_failures = {}
+
+
+def _login_failure_keys():
+    data = request.get_json(silent=True) or {}
+    email = data.get('email')
+    keys = [f"ip:{request.remote_addr}"]
+    if email:
+        keys.append(f"email:{str(email).lower()}")
+    return keys
+
+
+def _is_login_blocked(keys):
+    return any(
+        _login_failures.get(key, 0) >= LOGIN_MAX_FAILED_ATTEMPTS
+        for key in keys
+    )
+
+
+def _record_login_failure(keys):
+    for key in keys:
+        _login_failures[key] = _login_failures.get(key, 0) + 1
+
+
+def _clear_login_failures(keys):
+    for key in keys:
+        _login_failures.pop(key, None)
+
+
 @app.route('/login', methods=['POST'])
 def login():
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     email = data.get('email')
     password = data.get('password')
+
+    failure_keys = _login_failure_keys()
+
+    if _is_login_blocked(failure_keys):
+        return jsonify({
+            "message": "Too many failed login attempts. "
+                       "This IP address and email are temporarily blocked. "
+                       "Please try again later."
+        }), 429
 
     user = User.query.filter_by(email=email).first()
 
     if user and bcrypt.check_password_hash(user.password, password):
+        _clear_login_failures(failure_keys)
         token = create_access_token(identity=str(user.id))
         return jsonify({
             "message": "Login successful",
@@ -129,7 +273,16 @@ def login():
             "username": user.username
         })
 
+    _record_login_failure(failure_keys)
     return jsonify({"message": "Invalid email or password"}), 401
+
+
+@app.route('/logout', methods=['POST'])
+@jwt_required()
+def logout():
+    """Revoke the current access token by adding its jti to the BLOCKLIST."""
+    BLOCKLIST.add(get_jwt()["jti"])
+    return jsonify({"message": "Successfully logged out"}), 200
 
 
 # ============================================================
@@ -184,6 +337,7 @@ def submit_complaint():
     # Case-insensitive comparison so "My Issue" and "my issue" are treated as the same
     existing = Complaint.query.filter(
         Complaint.user_id == current_user,
+        Complaint.is_deleted.is_(False),
         db.func.lower(Complaint.title) == title.lower(),
         db.func.lower(Complaint.description) == description.lower()
     ).first()
@@ -203,7 +357,8 @@ def submit_complaint():
 @jwt_required()
 def get_my_complaints():
     current_user = get_jwt_identity()
-    complaints = Complaint.query.filter_by(user_id=current_user).all()
+    complaints = Complaint.query.filter_by(user_id=current_user) \
+        .filter(Complaint.is_deleted.is_(False)).all()
     complaint_list = [{
         "id": c.id,
         "title": c.title,
@@ -219,14 +374,16 @@ def delete_complaint(complaint_id):
     current_user = get_jwt_identity()
     complaint = Complaint.query.get(complaint_id)
 
-    if not complaint:
+    if not complaint or complaint.is_deleted:
         return jsonify({"message": "Complaint not found"}), 404
 
     if str(complaint.user_id) != str(current_user):
         return jsonify({"message": "Unauthorized: You can only delete your own complaints"}), 403
 
-    ComplaintLog.query.filter_by(complaint_id=complaint_id).delete()
-    db.session.delete(complaint)
+    # ── M2-F04: soft delete ────────────────────────────────
+    # The complaint row and its ComplaintLog audit history are preserved;
+    # the complaint is only hidden from every normal list.
+    complaint.is_deleted = True
     db.session.commit()
 
     return jsonify({"message": "Complaint deleted successfully"})
@@ -254,7 +411,7 @@ def view_all_complaints():
     if user.role != 'admin':
         return jsonify({"message": "Access denied"}), 403
 
-    complaints = Complaint.query.all()
+    complaints = Complaint.query.filter(Complaint.is_deleted.is_(False)).all()
     complaint_list = [{
         "id": c.id,
         "title": c.title,
@@ -274,12 +431,29 @@ def update_complaint_status(complaint_id):
         return jsonify({"message": "Access denied"}), 403
 
     complaint = Complaint.query.get(complaint_id)
-    if not complaint:
+    if not complaint or complaint.is_deleted:
         return jsonify({"message": "Complaint not found"}), 404
 
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     old_status = complaint.status
     new_status = data.get('status')
+
+    # ── M2-F03: value must be on the allowlist ─────────────
+    if new_status not in ALLOWED_STATUSES:
+        return jsonify({
+            "message": "Invalid status value. Allowed statuses: "
+                       + ", ".join(ALLOWED_STATUSES)
+        }), 400
+
+    # ── M2-F03: transition must be allowed ─────────────────
+    if new_status == old_status:
+        return jsonify({"message": "Complaint already has that status"}), 400
+    if new_status not in ALLOWED_STATUS_TRANSITIONS.get(old_status, set()):
+        return jsonify({
+            "message": f"Invalid status transition from '{old_status}' "
+                       f"to '{new_status}'"
+        }), 400
+
     complaint.status = new_status
 
     log = ComplaintLog(
@@ -303,11 +477,11 @@ def admin_delete_complaint(complaint_id):
         return jsonify({"message": "Access denied"}), 403
 
     complaint = Complaint.query.get(complaint_id)
-    if not complaint:
+    if not complaint or complaint.is_deleted:
         return jsonify({"message": "Complaint not found"}), 404
 
-    ComplaintLog.query.filter_by(complaint_id=complaint_id).delete()
-    db.session.delete(complaint)
+    # ── M2-F04: soft delete keeps the row + audit history ──
+    complaint.is_deleted = True
     db.session.commit()
 
     return jsonify({"message": "Complaint deleted successfully"})
@@ -357,8 +531,30 @@ def update_user_role(user_id):
     return jsonify({"message": f"User role updated to {new_role}"})
 
 
+def _ensure_soft_delete_column():
+    """Add Complaint.is_deleted to databases created before M2-F04.
+
+    db.create_all() never alters an existing table, so databases that
+    already contain `complaints` need the column added explicitly.
+    """
+    columns = [col["name"] for col in sa_inspect(db.engine).get_columns("complaints")]
+    if "is_deleted" not in columns:
+        db.session.execute(sa_text(
+            "ALTER TABLE complaints ADD COLUMN is_deleted "
+            "BOOLEAN NOT NULL DEFAULT FALSE"
+        ))
+        db.session.commit()
+
+
 with app.app_context():
     db.create_all()
+    _ensure_soft_delete_column()
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    # Serve with waitress instead of Flask's Werkzeug development server.
+    #   debug=False            -> debugger/pin disabled
+    #   ident=None             -> no "Server:" header is emitted
+    from waitress import serve
+
+    app.debug = False
+    serve(app, host='0.0.0.0', port=5000, ident=None)

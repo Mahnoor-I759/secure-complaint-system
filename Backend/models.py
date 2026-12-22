@@ -21,6 +21,9 @@ class Complaint(db.Model):
     description = db.Column(db.Text, nullable=False)
     status = db.Column(db.String(50), default='Pending')
     user_id = db.Column(db.Integer, db.ForeignKey('users.id'))
+    # Soft delete (M2-F04): rows are flagged, never removed, so the
+    # ComplaintLog audit history that references them stays intact.
+    is_deleted = db.Column(db.Boolean, nullable=False, default=False)
 
 
 class ComplaintLog(db.Model):
