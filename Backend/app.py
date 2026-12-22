@@ -112,15 +112,58 @@ def register_admin():
     return jsonify({"message": "Admin registered successfully"})
 
 
+# ── Brute-force protection for /login ───────────────────────
+# A maximum of 3 failed attempts is allowed per IP and per email.
+# The 4th attempt is rejected with HTTP 429 before credentials are checked.
+LOGIN_MAX_FAILED_ATTEMPTS = 3
+_login_failures = {}
+
+
+def _login_failure_keys():
+    data = request.get_json(silent=True) or {}
+    email = data.get('email')
+    keys = [f"ip:{request.remote_addr}"]
+    if email:
+        keys.append(f"email:{str(email).lower()}")
+    return keys
+
+
+def _is_login_blocked(keys):
+    return any(
+        _login_failures.get(key, 0) >= LOGIN_MAX_FAILED_ATTEMPTS
+        for key in keys
+    )
+
+
+def _record_login_failure(keys):
+    for key in keys:
+        _login_failures[key] = _login_failures.get(key, 0) + 1
+
+
+def _clear_login_failures(keys):
+    for key in keys:
+        _login_failures.pop(key, None)
+
+
 @app.route('/login', methods=['POST'])
 def login():
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     email = data.get('email')
     password = data.get('password')
+
+    failure_keys = _login_failure_keys()
+
+    if _is_login_blocked(failure_keys):
+        return jsonify({
+            "message": "Too many failed login attempts. "
+                       "This IP address and email are temporarily blocked. "
+                       "Please try again later."
+        }), 429
 
     user = User.query.filter_by(email=email).first()
 
     if user and bcrypt.check_password_hash(user.password, password):
+        _clear_login_failures(failure_keys)
         token = create_access_token(identity=str(user.id))
         return jsonify({
             "message": "Login successful",
@@ -129,6 +172,7 @@ def login():
             "username": user.username
         })
 
+    _record_login_failure(failure_keys)
     return jsonify({"message": "Invalid email or password"}), 401
 
 
