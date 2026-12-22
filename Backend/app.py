@@ -12,7 +12,17 @@ from dotenv import load_dotenv
 load_dotenv()  # Load variables from .env
 
 app = Flask(__name__)
-CORS(app)
+
+# ── Restrictive CORS policy (no wildcard) ──────────────────
+# CORS(app) previously reflected ANY origin (Access-Control-Allow-Origin: *),
+# letting arbitrary websites call this API and read the responses (CWE-942).
+# Only origins listed in CORS_ORIGINS (comma-separated) are allowed now.
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+    if origin.strip()
+]
+CORS(app, origins=ALLOWED_ORIGINS)
 
 # --- SECURITY CONFIGURATION ---
 # JWT secret key loaded from environment — never hard-coded
