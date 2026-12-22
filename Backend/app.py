@@ -1,6 +1,6 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
+from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity, get_jwt
 from flask_bcrypt import Bcrypt
 from config import Config
 from models import db, User, Complaint, ComplaintLog
@@ -12,7 +12,17 @@ from dotenv import load_dotenv
 load_dotenv()  # Load variables from .env
 
 app = Flask(__name__)
-CORS(app)
+
+# ── Restrictive CORS policy (no wildcard) ──────────────────
+# CORS(app) previously reflected ANY origin (Access-Control-Allow-Origin: *),
+# letting arbitrary websites call this API and read the responses (CWE-942).
+# Only origins listed in CORS_ORIGINS (comma-separated) are allowed now.
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
+    if origin.strip()
+]
+CORS(app, origins=ALLOWED_ORIGINS)
 
 # --- SECURITY CONFIGURATION ---
 # JWT secret key loaded from environment — never hard-coded
@@ -22,10 +32,32 @@ if not app.config["JWT_SECRET_KEY"]:
 
 app.config['JWT_VERIFY_SUB'] = False
 jwt = JWTManager(app)
+
+# ── JWT revocation (logout) ─────────────────────────────────
+# Tokens issued at login carry a unique "jti" claim. Once a user logs out,
+# that jti is added to BLOCKLIST and every subsequent request carrying it
+# is rejected with 401 Unauthorized.
+BLOCKLIST = set()
+
+
+@jwt.token_in_blocklist_loader
+def check_if_token_revoked(jwt_header, jwt_payload):
+    return jwt_payload.get("jti") in BLOCKLIST
+
+
 app.config.from_object(Config)
 
 db.init_app(app)
 bcrypt = Bcrypt(app)
+
+
+# ── Header hardening ───────────────────────────────────────
+# Strip the Server header (Werkzeug / Python version disclosure) from
+# every response so the stack version is never leaked to clients.
+@app.after_request
+def strip_server_header(response):
+    response.headers.pop("Server", None)
+    return response
 
 
 # ── Helpers ─────────────────────────────────────────────────
@@ -174,6 +206,14 @@ def login():
 
     _record_login_failure(failure_keys)
     return jsonify({"message": "Invalid email or password"}), 401
+
+
+@app.route('/logout', methods=['POST'])
+@jwt_required()
+def logout():
+    """Revoke the current access token by adding its jti to the BLOCKLIST."""
+    BLOCKLIST.add(get_jwt()["jti"])
+    return jsonify({"message": "Successfully logged out"}), 200
 
 
 # ============================================================
@@ -405,4 +445,10 @@ with app.app_context():
     db.create_all()
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    # Serve with waitress instead of Flask's Werkzeug development server.
+    #   debug=False            -> debugger/pin disabled
+    #   ident=None             -> no "Server:" header is emitted
+    from waitress import serve
+
+    app.debug = False
+    serve(app, host='0.0.0.0', port=5000, ident=None)
