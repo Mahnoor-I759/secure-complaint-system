@@ -1,6 +1,6 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
+from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity, get_jwt
 from flask_bcrypt import Bcrypt
 from config import Config
 from models import db, User, Complaint, ComplaintLog
@@ -22,6 +22,19 @@ if not app.config["JWT_SECRET_KEY"]:
 
 app.config['JWT_VERIFY_SUB'] = False
 jwt = JWTManager(app)
+
+# ── JWT revocation (logout) ─────────────────────────────────
+# Tokens issued at login carry a unique "jti" claim. Once a user logs out,
+# that jti is added to BLOCKLIST and every subsequent request carrying it
+# is rejected with 401 Unauthorized.
+BLOCKLIST = set()
+
+
+@jwt.token_in_blocklist_loader
+def check_if_token_revoked(jwt_header, jwt_payload):
+    return jwt_payload.get("jti") in BLOCKLIST
+
+
 app.config.from_object(Config)
 
 db.init_app(app)
@@ -130,6 +143,14 @@ def login():
         })
 
     return jsonify({"message": "Invalid email or password"}), 401
+
+
+@app.route('/logout', methods=['POST'])
+@jwt_required()
+def logout():
+    """Revoke the current access token by adding its jti to the BLOCKLIST."""
+    BLOCKLIST.add(get_jwt()["jti"])
+    return jsonify({"message": "Successfully logged out"}), 200
 
 
 # ============================================================
