@@ -28,6 +28,15 @@ db.init_app(app)
 bcrypt = Bcrypt(app)
 
 
+# ── Header hardening ───────────────────────────────────────
+# Strip the Server header (Werkzeug / Python version disclosure) from
+# every response so the stack version is never leaked to clients.
+@app.after_request
+def strip_server_header(response):
+    response.headers.pop("Server", None)
+    return response
+
+
 # ── Helpers ─────────────────────────────────────────────────
 
 def sanitize_text(value: str) -> str:
@@ -361,4 +370,10 @@ with app.app_context():
     db.create_all()
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    # Serve with waitress instead of Flask's Werkzeug development server.
+    #   debug=False            -> debugger/pin disabled
+    #   ident=None             -> no "Server:" header is emitted
+    from waitress import serve
+
+    app.debug = False
+    serve(app, host='0.0.0.0', port=5000, ident=None)
